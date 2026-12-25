@@ -1,0 +1,34 @@
+name: sync-upstream
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sync fork main with upstream concord-net/concord
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          resp=$(gh api -X POST "repos/${{ github.repository }}/merge-upstream" -f branch=main)
+          echo "$resp"
+          merge_type=$(echo "$resp" | jq -r '.merge_type // "none"')
+          echo "merge_type=$merge_type"
+          if [[ "$merge_type" == "fast-forward" || "$merge_type" == "merge" ]]; then
+            echo "Upstream updated ($merge_type). Triggering build-easytier.yml..."
+            gh workflow run build-easytier.yml --ref main
+          else
+            echo "Already up to date; skipping build."
+          fi
