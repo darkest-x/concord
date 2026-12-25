@@ -1,0 +1,135 @@
+name: build-easytier
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-easytier.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-24.04
+            host: x86_64-unknown-linux-gnu
+            target: aarch64-unknown-linux-musl
+            sha256: 7bf54ef24ecbca3f418e6b74ddc055e3a23b2cbf31ffc0b9a25775189df344ad
+    env:
+      TARGET: ${{ matrix.target }}
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: easytier-${{ matrix.target }}
+
+      - uses: ./.github/actions/go
+      - uses: ./.github/actions/ca-bundle
+
+      - name: Install musl toolchain (4 KiB page jemalloc)
+        if: endsWith(matrix.target, '-linux-musl')
+        shell: bash
+        env:
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          rustup target add "$TARGET"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o tools.tar.xz "https://github.com/cross-tools/musl-cross/releases/download/20261001/$TARGET.tar.xz"
+          echo "$SHA256  tools.tar.xz" | sha256sum -c -
+          tar -xf tools.tar.xz
+          echo "$PWD/$TARGET/bin" >> "$GITHUB_PATH"
+          key=${TARGET//-/_}
+          {
+            echo "CC_$key=$TARGET-gcc"
+            echo "CXX_$key=$TARGET-g++"
+            echo "AR_$key=$TARGET-ar"
+            echo "BINDGEN_EXTRA_CLANG_ARGS_$key=--sysroot=$PWD/$TARGET/$TARGET/sysroot"
+            echo "CARGO_TARGET_${key^^}_LINKER=$TARGET-gcc"
+            # Static musl cannot load the Tailscale shared library.
+            echo "CARGO_TARGET_${key^^}_RUSTFLAGS=-Ctarget-feature=-crt-static"
+            # Optimize jemalloc for 4 KiB-page ARM64 Linux / OpenWrt (e.g. 360T7).
+            echo "JEMALLOC_SYS_WITH_LG_PAGE=12"
+          } >> "$GITHUB_ENV"
+
+      - name: Install NASM
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: choco install nasm --no-progress -y
+
+      - name: Build native release on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          LIBCLANG_PATH: C:\Program Files\LLVM\bin
+        run: |
+          if ((rustc -vV) -cnotcontains "host: $env:TARGET") { throw "Unexpected Rust host" }
+          $env:Path = "C:\Program Files\NASM;$env:Path"
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" x64 && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { Set-Item -LiteralPath "Env:$($Matches[1])" -Value $Matches[2] }
+          }
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $link = (Get-Command link.exe).Source
+          if ((Split-Path $link) -ne (Split-Path (Get-Command cl.exe).Source)) { throw "Unexpected linker: $link" }
+          Get-Command gcc, nasm, link.exe, cl.exe, cargo, rustc, go | Select-Object -ExpandProperty Source
+          cargo run --locked -p xtask -- dist --target "$env:TARGET" --out dist
+
+      - name: Build release on Unix (jemalloc enabled automatically by xtask dist)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          RUST_HOST: ${{ matrix.host || matrix.target }}
+        run: |
+          rustc -vV | tr -d '\r' | grep -Fx "host: $RUST_HOST"
+          cargo run --locked -p xtask -- dist --target "$TARGET" --out dist
+
+      - name: Package and generate SHA256SUMS
+        shell: bash
+        run: |
+          ver=$(jq -er '.version' dist/dist.json | tr -d '\r')
+          short_sha=$(git rev-parse --short HEAD)
+          core=$(jq -er '.core.file' dist/dist.json | tr -d '\r')
+          tsnet=$(jq -er '.tsnet.file' dist/dist.json | tr -d '\r')
+          cp LICENSE THIRD_PARTY_NOTICES.md dist/
+          members=("$core" "$tsnet" dist.json LICENSE THIRD_PARTY_NOTICES.md)
+          mkdir -p archives
+          asset="concord-v${ver}-${short_sha}-${TARGET}"
+          cd dist
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python -m zipfile -c "../archives/${asset}.zip" "${members[@]}"
+            cp "$core" "../archives/${asset}.exe"
+            cd ../archives
+            sha256sum "${asset}.zip" "${asset}.exe" > SHA256SUMS
+          else
+            COPYFILE_DISABLE=1 tar -czf "../archives/${asset}.tar.gz" "${members[@]}"
+            cp "$core" "../archives/${asset}"
+            cd ../archives
+            sha256sum "${asset}.tar.gz" "${asset}" > SHA256SUMS
+          fi
+          ls -lh
+          cat SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: concord-easytier-${{ matrix.target }}
+          path: archives/*
+          if-no-files-found: error
